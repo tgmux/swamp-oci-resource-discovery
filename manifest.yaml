@@ -1,0 +1,22 @@
+manifestVersion: 1
+name: "@dodgy-cloud/oci-resource-inventory"
+version: "2026.12.13.1"
+description: |
+  Inventories every resource in an OCI tenancy, across every subscribed
+  region and compartment, into Postgres. One Resource Search listing per
+  region covers every searchable resource type with no setup; tenancy-wide
+  IAM resources are stored once as region global. Regions are discovered from
+  the tenancy's subscriptions, not listed.
+license: MIT
+repository: https://github.com/tgmux/swamp-oci-resource-discovery
+labels:
+  - oci
+  - oracle-cloud
+  - inventory
+  - postgres
+  - resource-search
+behaviors:
+  - oci_resource_inventory.ts
+additionalFiles:
+  - README.md
+  - LICENSE
