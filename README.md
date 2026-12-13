@@ -79,6 +79,7 @@ One definition per tenancy; a workflow can `forEach` over them.
 | `onlyRegions`        | all     | Read only these regions (testing, a quick look). The scan is then never marked complete.                                                        |
 | `onlyTypes`          | all     | Read only these Resource Search types, e.g. `instance`, `vcn`, `bucket`. Removal marking is limited to those types; the scan is never complete. |
 | `includeGlobal`      | `true`  | Read tenancy-wide IAM resources into region `global`. Compartments are read either way, for the paths.                                          |
+| `allowEmptyRegions`  | `false` | Mark rows removed in a region whose listing came back empty. Off by default: rows in such a region are held back (see below).                   |
 
 ## Postgres
 
@@ -87,8 +88,9 @@ failed scan changes nothing. That first write needs a role that may create the
 schema (or owns it); later scans only need `USAGE` on the schema and `SELECT`,
 `INSERT` and `UPDATE` on `resources` and `scans`. Connecting times out after 30
 seconds, and a statement, or waiting for another scan's write to finish, after
-15 minutes. With `sslmode=require` the `pg` driver also verifies the server
-certificate; use `sslmode=no-verify` only if you mean to skip that.
+15 minutes. The timeouts are set inside the transaction, so connection poolers
+such as PgBouncer work. With `sslmode=require` the `pg` driver also verifies the
+server certificate; use `sslmode=no-verify` only if you mean to skip that.
 
 `<schema>.resources`: one row per resource ever seen.
 
@@ -133,6 +135,17 @@ Only where the scan knows it saw everything:
 Skipped regions, regions outside `onlyRegions`, regions whose listing failed,
 and regions whose subscription is still in progress are left alone.
 
+A region whose listing comes back completely empty while Postgres still has live
+rows there is **held back**: its rows are not marked removed, and it is listed
+in `heldBackRegions` with a warning. An empty listing over live rows is more
+often Search not seeing the region (a policy limited to some regions, for
+example) than everything in it being deleted. If the region really was emptied,
+run the scan once with `allowEmptyRegions`. The same applies to the IAM listing
+and, with `onlyTypes`, to each type scope.
+
+A row whose compartment path can't be worked out this time (its compartment is
+not visible) keeps the path it had, unless the resource moved compartment.
+
 A scan that can't prove it sees the tenancy writes nothing at all, so it can't
 mark everything removed: it fails if the IAM listing fails, if Search shows no
 policy in the root compartment (every tenancy has one that can't be deleted), if
@@ -143,8 +156,8 @@ region.
 
 - `scan` (`summary`): scan ID, tenancy, home regions, per-region completeness,
   resource and type counts, how many terminated or deleted results were left
-  out, errors, skipped and disabled regions, and the inserted, updated and
-  removed counts.
+  out, errors, skipped and disabled regions, the inserted, updated and removed
+  counts, and `heldBackRegions`.
 
 ## Things to know
 
@@ -165,7 +178,7 @@ region.
   with no per-type calls, so it should be far quicker than the AWS behavior's
   Cloud Control sweep. Raise `callTimeoutSeconds` for a region with a very large
   number of resources.
-- **Retries.** Throttling and server errors are retried up to six times with a
+- **Retries.** Throttling and server errors are retried up to five times with a
   short backoff, and not at all once a call is cancelled or timed out. The OCI
   SDK prints a line to stderr for each retry and each error it won't retry
   (`Request failed …`, `Request cannot be retried …`); those are its own, not

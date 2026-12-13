@@ -62,6 +62,12 @@ export interface ScanWrite {
   /** Per-region coverage and errors, stored as JSON on the scan row. */
   regions: unknown;
   errors: unknown;
+  /**
+   * Mark rows removed even in a scope the scan saw nothing at all in. Off by
+   * default: an empty listing over live rows is more likely Search not seeing
+   * a region (a region-limited policy, say) than everything being deleted.
+   */
+  allowEmptyScopes?: boolean;
 }
 
 /** What a write changed. */
@@ -69,6 +75,11 @@ export interface WriteResult {
   inserted: number;
   updated: number;
   removed: number;
+  /**
+   * Covered regions whose listing was empty while Postgres still had live
+   * rows there; those rows were left alone (see allowEmptyScopes).
+   */
+  heldBack: string[];
 }
 
 /** Storage the scan writes to. Tests pass a fake through `_store`. */
@@ -85,13 +96,14 @@ const BATCH = 1000;
 
 /** Limits so an unresponsive database can't hang a scan. */
 const CONNECT_TIMEOUT_MS = 30_000;
-const STATEMENT_TIMEOUT_MS = 15 * 60_000;
-/** Covers waiting for another tenancy's scan to finish writing. */
-const LOCK_TIMEOUT_MS = 15 * 60_000;
+/** Per statement, and for waiting on another tenancy's scan to finish. */
+const STATEMENT_TIMEOUT = "15min";
+const LOCK_TIMEOUT = "15min";
 
-function ddl(s: string): string[] {
+/** The DDL; `CREATE SCHEMA` needs CREATE on the database even when it exists. */
+function ddl(s: string, schemaExists: boolean): string[] {
   return [
-    `CREATE SCHEMA IF NOT EXISTS ${s}`,
+    ...(schemaExists ? [] : [`CREATE SCHEMA IF NOT EXISTS ${s}`]),
     `CREATE TABLE IF NOT EXISTS ${s}.resources (
       resource_key        text PRIMARY KEY,
       tenancy_id          text NOT NULL,
@@ -157,8 +169,9 @@ export function checkSchemaName(name: string): string {
 
 /**
  * The Postgres store. Connects lazily on the first write. Tables are created
- * only when missing, so later scans need just USAGE on the schema and SELECT,
- * INSERT and UPDATE on the tables.
+ * only when missing (and the schema only when it is missing), so a role that
+ * owns an existing schema can make the first write, and later scans need just
+ * USAGE on the schema and SELECT, INSERT and UPDATE on the tables.
  */
 export class PgStore implements InventoryStore {
   #client: pg.Client;
@@ -170,28 +183,44 @@ export class PgStore implements InventoryStore {
     this.#client = new pg.Client({
       connectionString: databaseUrl,
       connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
-      statement_timeout: STATEMENT_TIMEOUT_MS,
-      lock_timeout: LOCK_TIMEOUT_MS,
     });
+    // A connection lost mid-write also fails the pending query, which is what
+    // reports it; without a listener the client's 'error' event would be an
+    // uncaught exception.
+    this.#client.on("error", () => {});
   }
 
-  async write(scan: ScanWrite, signal?: AbortSignal): Promise<WriteResult> {
-    signal?.throwIfAborted();
+  write(scan: ScanWrite, signal?: AbortSignal): Promise<WriteResult> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    const work = this.#write(scan);
+    if (!signal) return work;
+    // Once abandoned, its eventual failure is expected.
+    work.catch(() => {});
     const c = this.#client;
-    // Closing the connection is the only way to stop a running query; the
-    // server then rolls the transaction back.
-    const onAbort = () => {
-      c.end().catch(() => {});
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      return await this.#write(scan);
-    } catch (e) {
-      if (signal?.aborted) throw signal.reason;
-      throw e;
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-    }
+    return new Promise<WriteResult>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason);
+        // Closing the connection is the only way to stop a running query
+        // (the server then rolls the transaction back). Before the socket is
+        // up, end() alone leaves connect() pending, so destroy it too.
+        const stream = (c as unknown as {
+          connection?: { stream?: { destroy?: () => void } };
+        }).connection?.stream;
+        c.end().catch(() => {});
+        stream?.destroy?.();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      work.then(
+        (v) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
+    });
   }
 
   async #write(scan: ScanWrite): Promise<WriteResult> {
@@ -203,6 +232,10 @@ export class PgStore implements InventoryStore {
     }
     await c.query("BEGIN");
     try {
+      // Set here rather than as connection parameters, which poolers such as
+      // PgBouncer refuse.
+      await c.query(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
+      await c.query(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT}'`);
       // Serialise schema creation between concurrent scans (one per tenancy).
       await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
         `oci-resource-inventory:${s}`,
@@ -211,12 +244,15 @@ export class PgStore implements InventoryStore {
       // the view until commit) and needs CREATE rights, so only run it when
       // something is missing.
       const present = await c.query(
-        `SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL
-           AND to_regclass($3) IS NOT NULL AS ok`,
-        [`${s}.resources`, `${s}.scans`, `${s}.current_resources`],
+        `SELECT to_regnamespace($4) IS NOT NULL AS schema,
+           to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL
+           AND to_regclass($3) IS NOT NULL AS tables`,
+        [`${s}.resources`, `${s}.scans`, `${s}.current_resources`, s],
       );
-      if (!present.rows[0]?.ok) {
-        for (const stmt of ddl(s)) await c.query(stmt);
+      if (!present.rows[0]?.tables) {
+        for (const stmt of ddl(s, present.rows[0]?.schema === true)) {
+          await c.query(stmt);
+        }
       }
 
       let inserted = 0;
@@ -261,7 +297,14 @@ export class PgStore implements InventoryStore {
              tenancy_id = EXCLUDED.tenancy_id, label = EXCLUDED.label,
              region = EXCLUDED.region,
              compartment_id = EXCLUDED.compartment_id,
-             compartment_path = EXCLUDED.compartment_path,
+             -- A path that couldn't be worked out this time doesn't erase
+             -- the known one, unless the resource moved.
+             compartment_path = CASE
+               WHEN EXCLUDED.compartment_path IS NULL
+                 AND EXCLUDED.compartment_id IS NOT DISTINCT FROM
+                   t.compartment_id
+               THEN t.compartment_path
+               ELSE EXCLUDED.compartment_path END,
              resource_type = EXCLUDED.resource_type,
              display_name = EXCLUDED.display_name,
              availability_domain = EXCLUDED.availability_domain,
@@ -281,8 +324,32 @@ export class PgStore implements InventoryStore {
         }
       }
 
+      // A scope the scan saw nothing in, over live rows, is held back.
+      const heldBack: string[] = [];
+      const covered: CoveredScope[] = [];
+      for (const scope of scan.covered) {
+        const types = scope.types?.map((t) => t.toLowerCase());
+        const seen = scan.rows.some((r) =>
+          r.region === scope.region &&
+          (!types || types.includes(r.resourceType.toLowerCase()))
+        );
+        if (seen || scan.allowEmptyScopes) {
+          covered.push(scope);
+          continue;
+        }
+        const live = await c.query(
+          `SELECT EXISTS (SELECT 1 FROM ${s}.resources
+             WHERE tenancy_id = $1 AND region = $2 AND removed_at IS NULL
+               AND ($3::text[] IS NULL OR lower(resource_type) = ANY($3::text[]))
+           ) AS live`,
+          [scan.tenancyId, scope.region, types ?? null],
+        );
+        if (live.rows[0]?.live) heldBack.push(scope.region);
+        else covered.push(scope);
+      }
+
       let removed = 0;
-      const whole = scan.covered.filter((c) => !c.types).map((c) => c.region);
+      const whole = covered.filter((c) => !c.types).map((c) => c.region);
       if (whole.length > 0) {
         const res = await c.query(
           `UPDATE ${s}.resources SET removed_at = $3
@@ -292,7 +359,7 @@ export class PgStore implements InventoryStore {
         );
         removed += res.rowCount ?? 0;
       }
-      for (const scope of scan.covered.filter((c) => c.types?.length)) {
+      for (const scope of covered.filter((c) => c.types?.length)) {
         const res = await c.query(
           `UPDATE ${s}.resources SET removed_at = $4
            WHERE tenancy_id = $1 AND region = $2
@@ -330,7 +397,7 @@ export class PgStore implements InventoryStore {
         ],
       );
       await c.query("COMMIT");
-      return { inserted, updated, removed };
+      return { inserted, updated, removed, heldBack };
     } catch (e) {
       await c.query("ROLLBACK").catch(() => {});
       throw e;

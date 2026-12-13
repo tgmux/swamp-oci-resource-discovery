@@ -98,6 +98,9 @@ const ScanArgsSchema = z.object({
   onlyTypes: z.array(z.string()).optional().describe(
     "Read only these Resource Search types, e.g. instance, vcn, bucket. Removal marking is limited to them, and the scan is never marked complete.",
   ),
+  allowEmptyRegions: z.boolean().default(false).describe(
+    "Mark rows removed in a region whose listing came back empty. Off by default: an empty listing over live rows is more likely Search not seeing the region than everything in it being deleted, so those rows are held back and reported instead.",
+  ),
   includeGlobal: z.boolean().default(true).describe(
     "Read tenancy-wide IAM resources (compartments, users, groups, policies, identity providers, tag namespaces and defaults) into region 'global'.",
   ),
@@ -141,6 +144,9 @@ const SummarySchema = z.object({
   inserted: z.number(),
   updated: z.number(),
   removed: z.number(),
+  heldBackRegions: z.array(z.string()).describe(
+    "Regions read completely but empty while Postgres still had live rows there; those rows were not marked removed (see allowEmptyRegions).",
+  ),
   complete: z.boolean().describe(
     "Every region (and the IAM listing) was read completely.",
   ),
@@ -643,9 +649,9 @@ export const behavior = {
         try {
           store = args._store ?? new PgStore(g.databaseUrl, schema);
         } catch {
-          // The driver's message quotes the URL, password included.
+          // The driver's message can quote the URL, password included.
           throw new Error(
-            "databaseUrl is not a valid Postgres URL; check it, and URL-encode any special characters in the password.",
+            "Could not set up the Postgres client from databaseUrl: check it is a valid URL (URL-encode special characters in the password) and that any SSL files it names are readable.",
           );
         }
         let written;
@@ -664,6 +670,7 @@ export const behavior = {
               region: r.region,
               error: r.error,
             })),
+            allowEmptyScopes: args.allowEmptyRegions ?? false,
           }, signal);
         } catch (e) {
           if (signal?.aborted) throw e;
@@ -687,11 +694,21 @@ export const behavior = {
           skippedRegions,
           disabledRegions,
           resources: rows.size,
-          ...written,
+          inserted: written.inserted,
+          updated: written.updated,
+          removed: written.removed,
+          heldBackRegions: written.heldBack,
           complete,
           startedAt,
           finishedAt,
         });
+
+        if (written.heldBack.length > 0) {
+          log?.warning(
+            "Search returned nothing in {regions}, where Postgres still has live rows; they were not marked removed. Check the credentials can see those regions, or rerun with allowEmptyRegions if they really are empty.",
+            { regions: written.heldBack.join(", ") },
+          );
+        }
 
         log?.info(
           "Tenancy {tenancyId}: {resources} resources ({inserted} new, {removed} removed) across {regions} regions; complete: {complete}",

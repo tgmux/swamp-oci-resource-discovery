@@ -88,15 +88,19 @@ class FakeOci implements Connection {
 /** Records what the scan would write to Postgres. */
 class FakeStore implements InventoryStore {
   writes: ScanWrite[] = [];
+  signals: (AbortSignal | undefined)[] = [];
   closed = false;
+  heldBack: string[] = [];
   constructor(private fail?: Error) {}
-  write(scan: ScanWrite) {
+  write(scan: ScanWrite, signal?: AbortSignal) {
+    this.signals.push(signal);
     if (this.fail) return Promise.reject(this.fail);
     this.writes.push(scan);
     return Promise.resolve({
       inserted: scan.rows.length,
       updated: 0,
       removed: 0,
+      heldBack: this.heldBack,
     });
   }
   close() {
@@ -600,7 +604,11 @@ Deno.test("database errors never carry the URL or its password", async () => {
       } as never,
       bad.context as never,
     );
-  const e2 = await assertRejects(run, Error, "not a valid Postgres URL");
+  const e2 = await assertRejects(
+    run,
+    Error,
+    "Could not set up the Postgres client",
+  );
   assert(!e2.message.includes("pa#ss"), e2.message);
 });
 
@@ -634,6 +642,27 @@ Deno.test("NUL characters are stripped and items without an OCID skipped", async
   assertEquals(
     t.store.last.rows.filter((r) => r.region === "us-ashburn-1").length,
     1,
+  );
+});
+
+Deno.test("the run's signal reaches the store, and held-back regions are reported", async () => {
+  const controller = new AbortController();
+  const store = new FakeStore();
+  store.heldBack = ["us-phoenix-1"];
+  const t = setup(tenancy(), {
+    store,
+    signal: controller.signal,
+    args: { allowEmptyRegions: false },
+  });
+  await t.run();
+  assertEquals(store.signals.length, 1);
+  assert(store.signals[0], "no signal passed to the store");
+  assertEquals(store.last.allowEmptyScopes, false);
+  assertEquals(t.summary()!.heldBackRegions, ["us-phoenix-1"]);
+  assert(
+    t.getLogs().some((l) =>
+      l.level === "warning" && JSON.stringify(l).includes("us-phoenix-1")
+    ),
   );
 });
 
