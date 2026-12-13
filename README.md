@@ -59,16 +59,16 @@ One definition per tenancy; a workflow can `forEach` over them.
 
 ### Global arguments
 
-| Argument                             | Description                                                                                                                                                                       |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tenancyId`, `userId`, `fingerprint` | API key authentication. Set all of them and `privateKey`, or none.                                                                                                                |
-| `privateKey`, `passphrase`           | The PEM private key and its passphrase, if any (sensitive; use `vault.get`). A key stored on one line with literal `\n` is accepted. A blank value is an error, never a fallback. |
-| `configFile`, `profile`              | Config file authentication, used when no key argument is set. Default `~/.oci/config`, profile `DEFAULT`. Setting these alongside key arguments is an error.                      |
-| `homeRegion`                         | Region for the tenancy-level calls and the IAM listing; any subscribed region works. Defaults to the config file profile's region; required with key arguments.                   |
-| `label`                              | Free-form label stored on every row, e.g. the profile name.                                                                                                                       |
-| `skipRegions`                        | Regions never to read, e.g. unreachable ones. Their rows are left as they are. Default `[]`.                                                                                      |
-| `databaseUrl`                        | Postgres connection URL (sensitive): store it with `swamp vault put` and wire it with `vault.get`.                                                                                |
-| `databaseSchema`                     | Schema for the tables, created if missing. A lower-case identifier. Default `oci_inventory`.                                                                                      |
+| Argument                             | Description                                                                                                                                                                                                                                  |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tenancyId`, `userId`, `fingerprint` | API key authentication. Set all of them and `privateKey`, or none.                                                                                                                                                                           |
+| `privateKey`, `passphrase`           | The PEM private key and its passphrase, if any (sensitive; use `vault.get`). A key stored on one line with literal `\n` is accepted. A blank value is an error, never a fallback.                                                            |
+| `configFile`, `profile`              | Config file authentication, used when no key argument is set. Default `~/.oci/config`, profile `DEFAULT`. Setting these alongside key arguments is an error.                                                                                 |
+| `homeRegion`                         | Region for the tenancy-level calls and the IAM listing; any subscribed region works. Defaults to the config file profile's region; required with key arguments, or with a profile that has none. It is read even if listed in `skipRegions`. |
+| `label`                              | Free-form label stored on every row, e.g. the profile name.                                                                                                                                                                                  |
+| `skipRegions`                        | Regions never to read, e.g. unreachable ones. Their rows are left as they are. Default `[]`.                                                                                                                                                 |
+| `databaseUrl`                        | Postgres connection URL (sensitive): store it with `swamp vault put` and wire it with `vault.get`. URL-encode special characters in the password. It never appears in error messages.                                                        |
+| `databaseSchema`                     | Schema for the tables, created if missing. A lower-case identifier. Default `oci_inventory`.                                                                                                                                                 |
 
 ### `scan` arguments
 
@@ -83,21 +83,26 @@ One definition per tenancy; a workflow can `forEach` over them.
 ## Postgres
 
 Tables are created on the first write, in one transaction with the data, so a
-failed scan changes nothing.
+failed scan changes nothing. That first write needs a role that may create the
+schema (or owns it); later scans only need `USAGE` on the schema and `SELECT`,
+`INSERT` and `UPDATE` on `resources` and `scans`. Connecting times out after 30
+seconds, and a statement, or waiting for another scan's write to finish, after
+15 minutes. With `sslmode=require` the `pg` driver also verifies the server
+certificate; use `sslmode=no-verify` only if you mean to skip that.
 
 `<schema>.resources`: one row per resource ever seen.
 
-| Column                                         | Meaning                                                                                                        |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `resource_key`                                 | Primary key: the resource's OCID.                                                                              |
-| `tenancy_id`, `label`, `region`                | `region` is `global` for tenancy-wide IAM resources.                                                           |
-| `compartment_id`, `compartment_path`           | `compartment_path` is null when the compartment couldn't be placed (IAM listing failed, or not visible).       |
-| `resource_type`                                | Resource Search's type name, e.g. `Instance`, `Vcn`, `Bucket`, `AutonomousDatabase`.                           |
-| `display_name`, `availability_domain`          |                                                                                                                |
-| `lifecycle_state`, `time_created`              | As Search reports them.                                                                                        |
-| `freeform_tags`, `defined_tags`, `system_tags` | JSONB.                                                                                                         |
-| `first_seen_at`, `last_seen_at`                | When the resource was first and last seen.                                                                     |
-| `last_scan_id`, `removed_at`                   | `removed_at` is set when a scan read the resource's scope completely and didn't see it; cleared if seen again. |
+| Column                                         | Meaning                                                                                                                                  |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `resource_key`                                 | Primary key: the resource's OCID.                                                                                                        |
+| `tenancy_id`, `label`, `region`                | `region` is `global` for tenancy-wide IAM resources.                                                                                     |
+| `compartment_id`, `compartment_path`           | Where the resource lives. For a compartment's own row that is its parent. `compartment_path` is null when the compartment can't be seen. |
+| `resource_type`                                | Resource Search's type name, e.g. `Instance`, `Vcn`, `Bucket`, `AutonomousDatabase`.                                                     |
+| `display_name`, `availability_domain`          |                                                                                                                                          |
+| `lifecycle_state`, `time_created`              | As Search reports them.                                                                                                                  |
+| `freeform_tags`, `defined_tags`, `system_tags` | JSONB.                                                                                                                                   |
+| `first_seen_at`, `last_seen_at`                | When the resource was first and last seen.                                                                                               |
+| `last_scan_id`, `removed_at`                   | `removed_at` is set when a scan read the resource's scope completely and didn't see it; cleared if seen again.                           |
 
 `<schema>.current_resources` is a view of the rows that are not removed.
 `<schema>.scans` records every scan: counts, completeness, and per-region
@@ -108,10 +113,11 @@ SELECT label, region, resource_type, count(*)
 FROM oci_inventory.current_resources
 GROUP BY 1, 2, 3 ORDER BY 4 DESC;
 
--- Everything in a compartment tree
+-- Everything in the /prod compartment tree
 SELECT compartment_path, resource_type, display_name
 FROM oci_inventory.current_resources
-WHERE compartment_path LIKE '/prod%';
+WHERE compartment_path = '/prod'
+   OR starts_with(compartment_path, '/prod/');
 ```
 
 ### When rows are marked removed
@@ -121,11 +127,17 @@ Only where the scan knows it saw everything:
 - a region whose listing was read to the last page: any row in that region not
   seen;
 - with `onlyTypes`: only rows of those types;
-- the IAM listing (`global`), when it succeeded;
-- a region no longer subscribed: every row in it.
+- the IAM listing (`global`);
+- a region the tenancy has no subscription to at all: every row in it.
 
-Skipped regions, regions outside `onlyRegions`, and regions whose listing failed
-are left alone.
+Skipped regions, regions outside `onlyRegions`, regions whose listing failed,
+and regions whose subscription is still in progress are left alone.
+
+A scan that can't prove it sees the tenancy writes nothing at all, so it can't
+mark everything removed: it fails if the IAM listing fails, if Search shows no
+policy in the root compartment (every tenancy has one that can't be deleted), if
+every region's listing fails, or if the subscription list has no ready home
+region.
 
 ## Output in swamp
 
@@ -139,9 +151,8 @@ are left alone.
 - **Search sees what the credentials can inspect.** Resource Search returns only
   resources the user may at least `inspect`, and says nothing about the rest, so
   a listing can be complete and still miss resources. Run the scan as a user or
-  group that can inspect the whole tenancy. As a guard, an IAM listing that
-  returns nothing at all fails the scan: every tenancy has at least its
-  administrators group and policy.
+  group that can inspect the whole tenancy. As a guard, a scan that can't see
+  the root compartment's policies fails without writing (see above).
 - **Search is eventually consistent.** A resource created in the last few
   minutes may not be listed yet. Search also keeps terminated and deleted
   resources for a while; they are left out (and counted in `goneSkipped`), so
@@ -154,6 +165,11 @@ are left alone.
   with no per-type calls, so it should be far quicker than the AWS behavior's
   Cloud Control sweep. Raise `callTimeoutSeconds` for a region with a very large
   number of resources.
+- **Retries.** Throttling and server errors are retried up to six times with a
+  short backoff, and not at all once a call is cancelled or timed out. The OCI
+  SDK prints a line to stderr for each retry and each error it won't retry
+  (`Request failed …`, `Request cannot be retried …`); those are its own, not
+  the scan's.
 
 ## Permissions
 
@@ -168,11 +184,12 @@ Allow group Inventory to inspect all-resources in tenancy
 
 ## Development
 
-Unit tests replace OCI and Postgres with fakes. The OCI SDK reads the home
-directory when it loads, hence `--allow-sys`:
+Unit tests replace OCI and Postgres with fakes; `sdk_test.ts` drives the real
+OCI SDK against a stubbed `fetch`. The SDK reads the home directory when it
+loads, hence `--allow-sys`, and one test writes a temporary config file:
 
 ```sh
-deno test --allow-env --allow-read --allow-sys extensions/behaviors/
+deno test --allow-env --allow-read --allow-sys --allow-write extensions/behaviors/
 ```
 
 The Postgres store tests run when `TEST_DATABASE_URL` points at a database they
@@ -180,7 +197,8 @@ can create schemas in:
 
 ```sh
 TEST_DATABASE_URL=postgres://user@localhost:5432/scratch \
-  deno test --allow-env --allow-read --allow-sys --allow-net extensions/behaviors/
+  deno test --allow-env --allow-read --allow-sys --allow-write --allow-net \
+  extensions/behaviors/
 ```
 
 ## License

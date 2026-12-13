@@ -22,6 +22,7 @@ import {
   type InventoryStore,
   isGlobalType,
   type OciApi,
+  redact,
   rowFromSearch,
   type ScanWrite,
   type SearchItem,
@@ -260,7 +261,13 @@ Deno.test("every region is listed once, IAM once as global, all stored", async (
   assertEquals(fake.searches("us-phoenix-1"), ["query all resources"]);
   assertEquals(fake.searches("us-ashburn-1").sort(), [
     "query all resources",
-    `query ${GLOBAL_TYPES.join(", ")} resources`,
+    `query ${
+      [
+        "compartment",
+        "policy",
+        ...GLOBAL_TYPES.filter((t) => t !== "compartment" && t !== "policy"),
+      ].join(", ")
+    } resources`,
   ]);
   assertEquals(fake.searches("eu-frankfurt-1"), []);
 
@@ -361,7 +368,7 @@ Deno.test("a region that never answers times out and is recorded", async () => {
   assertStringIncludes(phx.error as string, "Timed out");
 });
 
-Deno.test("a failed IAM listing leaves global uncovered and paths unknown", async () => {
+Deno.test("a failed IAM listing fails the scan without writing", async () => {
   const fake = tenancy();
   const regional = fake.handlers["us-ashburn-1:searchResources"];
   fake.handlers["us-ashburn-1:searchResources"] = (arg, signal) => {
@@ -371,21 +378,23 @@ Deno.test("a failed IAM listing leaves global uncovered and paths unknown", asyn
     return regional(arg, signal);
   };
   const t = setup(fake);
-  await t.run();
-  const w = t.store.last;
-  assertEquals(w.covered.some((c) => c.region === "global"), false);
-  const web = w.rows.find((r) =>
-    r.resourceKey === "ocid1.instance.oc1.iad.i1"
-  )!;
-  assertEquals(web.compartmentPath, null);
-  assertEquals(w.complete, false);
+  await assertRejects(
+    () => t.run(),
+    Error,
+    "IAM listing in us-ashburn-1 failed",
+  );
+  assertEquals(t.store.writes, []);
 });
 
 Deno.test("includeGlobal false still reads compartments for paths, stores no IAM", async () => {
   const fake = tenancy();
   const t = setup(fake, { args: { includeGlobal: false } });
   await t.run();
-  assert(fake.searches("us-ashburn-1").includes("query compartment resources"));
+  assert(
+    fake.searches("us-ashburn-1").includes(
+      "query compartment, policy resources",
+    ),
+  );
   const w = t.store.last;
   assertEquals(w.rows.some((r) => r.region === "global"), false);
   assertEquals(w.covered.some((c) => c.region === "global"), false);
@@ -419,10 +428,14 @@ Deno.test("onlyTypes narrows the queries and the removal scopes", async () => {
 });
 
 Deno.test("onlyTypes rejects anything that isn't a type name", async () => {
+  for (const bad of ["instance resources where 1=1 || vcn", "all", "ALL"]) {
+    const t = setup(tenancy(), { args: { onlyTypes: [bad] } });
+    await assertRejects(() => t.run(), Error, "onlyTypes must be", bad);
+  }
   const t = setup(tenancy(), {
-    args: { onlyTypes: ["instance resources where 1=1 || vcn"] },
+    args: { onlyTypes: ["policy"], includeGlobal: false },
   });
-  await assertRejects(() => t.run(), Error, "onlyTypes must be");
+  await assertRejects(() => t.run(), Error, "nothing would be read");
 });
 
 Deno.test("onlyRegions and skipRegions limit what is read and covered", async () => {
@@ -453,34 +466,90 @@ Deno.test("onlyRegions and skipRegions limit what is read and covered", async ()
   assertEquals(t2.store.last.complete, false);
 });
 
-Deno.test("every listing failing throws without writing", async () => {
-  const fake = tenancy({
-    "*:searchResources": () => {
-      throw ociError(404, "NotAuthorizedOrNotFound", "no access");
-    },
-  });
-  for (const k of Object.keys(fake.handlers)) {
-    if (k.endsWith(":searchResources") && !k.startsWith("*")) {
-      delete fake.handlers[k];
-    }
+/** A tenancy whose IAM listing works but whose regions answer `handler`. */
+function regionsAnswer(handler: Handler): FakeOci {
+  const fake = tenancy();
+  for (const region of ["us-ashburn-1", "us-phoenix-1"]) {
+    const original = fake.handlers[`${region}:searchResources`];
+    fake.handlers[`${region}:searchResources`] = (arg, signal) =>
+      (arg as { query: string }).query.startsWith("query compartment")
+        ? original(arg, signal)
+        : handler(arg, signal);
   }
+  return fake;
+}
+
+Deno.test("every region failing throws without writing", async () => {
+  const fake = regionsAnswer(() => {
+    throw ociError(404, "NotAuthorizedOrNotFound", "no access");
+  });
   const t = setup(fake);
-  await assertRejects(() => t.run(), Error, "Every listing failed");
+  await assertRejects(() => t.run(), Error, "Every region's listing failed");
   assertEquals(t.store.writes, []);
 });
 
-Deno.test("an IAM listing that sees nothing is a permissions problem", async () => {
-  const fake = tenancy({
-    "*:searchResources": () => ({ items: [] }),
-  });
-  for (const k of Object.keys(fake.handlers)) {
-    if (k.endsWith(":searchResources") && !k.startsWith("*")) {
-      delete fake.handlers[k];
-    }
+Deno.test("credentials that can't see the root policy fail the scan, whatever the arguments", async () => {
+  for (
+    const args of [
+      {},
+      { includeGlobal: false },
+      { onlyTypes: ["instance"] },
+    ]
+  ) {
+    // Search sees nothing at all: every region empty, no IAM.
+    const fake = tenancy({}, { "us-ashburn-1": [], "us-phoenix-1": [] });
+    fake.handlers["us-ashburn-1:searchResources"] = () => ({ items: [] });
+    const t = setup(fake, { args });
+    await assertRejects(
+      () => t.run(),
+      Error,
+      "no policy in the root compartment",
+      JSON.stringify(args),
+    );
+    assertEquals(t.store.writes, [], JSON.stringify(args));
   }
+});
+
+Deno.test("an in-progress or unknown subscription is neither read nor covered", async () => {
+  const fake = tenancy({
+    "us-ashburn-1:listRegionSubscriptions": () => [
+      { regionName: "us-ashburn-1", status: "READY", isHomeRegion: true },
+      { regionName: "us-phoenix-1", status: "IN_PROGRESS" },
+      { regionName: "eu-frankfurt-1", status: "SUSPENDED" },
+    ],
+  });
   const t = setup(fake);
-  await assertRejects(() => t.run(), Error, "no IAM resources at all");
-  assertEquals(t.store.writes, []);
+  await t.run();
+  assertEquals(fake.searches("us-phoenix-1"), []);
+  assertEquals(
+    t.store.last.covered.map((c) => c.region).sort(),
+    ["global", "us-ashburn-1"],
+  );
+  assertEquals(t.summary()!.disabledRegions, [
+    "eu-frankfurt-1",
+    "us-phoenix-1",
+  ]);
+});
+
+Deno.test("subscriptions without a ready home region are refused", async () => {
+  for (const subs of [[], [{ regionName: "us-ashburn-1", status: "READY" }]]) {
+    const fake = tenancy({
+      "us-ashburn-1:listRegionSubscriptions": () => subs,
+    });
+    const t = setup(fake);
+    await assertRejects(() => t.run(), Error, "no ready home region");
+    assertEquals(t.store.writes, []);
+  }
+});
+
+Deno.test("a skipped region that isn't subscribed is still left alone", async () => {
+  const fake = tenancy();
+  const t = setup(fake, { globalArgs: { skipRegions: ["eu-frankfurt-1"] } });
+  await t.run();
+  assertEquals(
+    t.store.last.covered.some((c) => c.region === "eu-frankfurt-1"),
+    false,
+  );
 });
 
 Deno.test("a tenancy-level failure throws a clear error", async () => {
@@ -504,6 +573,68 @@ Deno.test("a database failure fails the scan and writes no summary", async () =>
   await assertRejects(() => t.run(), Error, "nothing was changed");
   assertEquals(t.summary(), undefined);
   assert(store.closed);
+});
+
+Deno.test("database errors never carry the URL or its password", async () => {
+  const url = "postgres://inv:S3cr%23t@db.example.com:5432/inv";
+  const store = new FakeStore(
+    new Error(`could not connect to ${url} as inv with S3cr#t`),
+  );
+  const t = setup(tenancy(), { store, globalArgs: { databaseUrl: url } });
+  const e = await assertRejects(() => t.run(), Error);
+  assert(!e.message.includes("S3cr"), e.message);
+  assertStringIncludes(e.message, "***");
+
+  // A URL the driver can't parse: its message would quote it.
+  const bad = setup(tenancy(), {
+    store: undefined,
+    globalArgs: { databaseUrl: "postgres://inv:pa#ss@db.example.com:x/inv" },
+  });
+  const run = () =>
+    behavior.methods.scan.execute(
+      {
+        concurrency: 1,
+        callTimeoutSeconds: 5,
+        includeGlobal: true,
+        _oci: tenancy(),
+      } as never,
+      bad.context as never,
+    );
+  const e2 = await assertRejects(run, Error, "not a valid Postgres URL");
+  assert(!e2.message.includes("pa#ss"), e2.message);
+});
+
+Deno.test("redact covers the URL, the raw password and the decoded one", () => {
+  const url = "postgres://u:p%40ss@h/db";
+  assertEquals(
+    redact(`a ${url} b p%40ss c p@ss`, url),
+    "a *** b *** c ***",
+  );
+  assertEquals(redact("nothing secret", "postgres://h/db"), "nothing secret");
+});
+
+Deno.test("NUL characters are stripped and items without an OCID skipped", async () => {
+  const fake = tenancy({}, {
+    "us-ashburn-1": [
+      item("Bucket", "ocid1.bucket.oc1.iad.b", {
+        displayName: "bad\u0000name",
+        freeformTags: { "k\u0000": "v\u0000" },
+      }),
+      { resourceType: "Bucket" } as SearchItem,
+    ],
+    "us-phoenix-1": [],
+  });
+  const t = setup(fake);
+  await t.run();
+  const row = t.store.last.rows.find((r) =>
+    r.resourceKey === "ocid1.bucket.oc1.iad.b"
+  )!;
+  assertEquals(row.displayName, "badname");
+  assertEquals(row.freeformTags, { k: "v" });
+  assertEquals(
+    t.store.last.rows.filter((r) => r.region === "us-ashburn-1").length,
+    1,
+  );
 });
 
 Deno.test("cancelling the run stops it instead of recording errors", async () => {

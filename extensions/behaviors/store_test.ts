@@ -171,6 +171,73 @@ Deno.test({
     }),
 });
 
+Deno.test({
+  name: "store: once the tables exist, a role without CREATE rights can write",
+  ...opts,
+  fn: () =>
+    withSchema(async (store, q, schema) => {
+      await store.write(scan([row("vcn-1")], [{ region: "us-ashburn-1" }]));
+      const role = `inv_writer_${crypto.randomUUID().slice(0, 8)}`;
+      await q(`CREATE ROLE ${role} LOGIN`);
+      try {
+        await q(`GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
+        await q(
+          `GRANT SELECT, INSERT, UPDATE ON ${schema}.resources, ${schema}.scans TO ${role}`,
+        );
+        await q(`GRANT SELECT ON ${schema}.current_resources TO ${role}`);
+        const u = new URL(url!);
+        u.username = role;
+        u.password = "";
+        const limited = new PgStore(u.toString(), schema);
+        try {
+          const r = await limited.write(
+            scan([row("vcn-1"), row("vcn-2")], [{ region: "us-ashburn-1" }]),
+          );
+          assertEquals(r, { inserted: 1, updated: 1, removed: 0 });
+        } finally {
+          await limited.close();
+        }
+      } finally {
+        await q(`DROP OWNED BY ${role}`);
+        await q(`DROP ROLE ${role}`);
+      }
+    }),
+});
+
+Deno.test({
+  name: "store: aborting a write rolls it back",
+  ...opts,
+  fn: () =>
+    withSchema(async (store, q, schema) => {
+      await store.write(scan([row("vcn-1")], [{ region: "us-ashburn-1" }]));
+      // Hold the advisory lock so the next write waits inside its transaction.
+      const blocker = new pg.Client({ connectionString: url });
+      await blocker.connect();
+      await blocker.query("BEGIN");
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        `oci-resource-inventory:${schema}`,
+      ]);
+      const second = new PgStore(url!, schema);
+      try {
+        const controller = new AbortController();
+        const pending = second.write(
+          scan([row("vcn-9")], [{ region: "us-ashburn-1" }]),
+          controller.signal,
+        );
+        setTimeout(() => controller.abort(new Error("cancelled")), 200);
+        await assertRejects(() => pending, Error, "cancelled");
+      } finally {
+        await blocker.query("ROLLBACK");
+        await blocker.end();
+        await second.close().catch(() => {});
+      }
+      const rows = await q(
+        `SELECT resource_key FROM ${schema}.resources ORDER BY 1`,
+      ) as { resource_key: string }[];
+      assertEquals(rows.map((r) => r.resource_key), ["vcn-1"]);
+    }),
+});
+
 Deno.test("checkSchemaName accepts identifiers and rejects anything else", () => {
   assertEquals(checkSchemaName("oci_inventory"), "oci_inventory");
   for (

@@ -73,7 +73,8 @@ export interface WriteResult {
 
 /** Storage the scan writes to. Tests pass a fake through `_store`. */
 export interface InventoryStore {
-  write(scan: ScanWrite): Promise<WriteResult>;
+  /** Write a scan in one transaction; aborting `signal` abandons it. */
+  write(scan: ScanWrite, signal?: AbortSignal): Promise<WriteResult>;
   close(): Promise<void>;
 }
 
@@ -81,6 +82,12 @@ const SCHEMA_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
 
 /** Rows per INSERT statement. */
 const BATCH = 1000;
+
+/** Limits so an unresponsive database can't hang a scan. */
+const CONNECT_TIMEOUT_MS = 30_000;
+const STATEMENT_TIMEOUT_MS = 15 * 60_000;
+/** Covers waiting for another tenancy's scan to finish writing. */
+const LOCK_TIMEOUT_MS = 15 * 60_000;
 
 function ddl(s: string): string[] {
   return [
@@ -148,7 +155,11 @@ export function checkSchemaName(name: string): string {
   return name;
 }
 
-/** The Postgres store. Connects lazily on the first write. */
+/**
+ * The Postgres store. Connects lazily on the first write. Tables are created
+ * only when missing, so later scans need just USAGE on the schema and SELECT,
+ * INSERT and UPDATE on the tables.
+ */
 export class PgStore implements InventoryStore {
   #client: pg.Client;
   #schema: string;
@@ -156,10 +167,34 @@ export class PgStore implements InventoryStore {
 
   constructor(databaseUrl: string, schema: string) {
     this.#schema = checkSchemaName(schema);
-    this.#client = new pg.Client({ connectionString: databaseUrl });
+    this.#client = new pg.Client({
+      connectionString: databaseUrl,
+      connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+      statement_timeout: STATEMENT_TIMEOUT_MS,
+      lock_timeout: LOCK_TIMEOUT_MS,
+    });
   }
 
-  async write(scan: ScanWrite): Promise<WriteResult> {
+  async write(scan: ScanWrite, signal?: AbortSignal): Promise<WriteResult> {
+    signal?.throwIfAborted();
+    const c = this.#client;
+    // Closing the connection is the only way to stop a running query; the
+    // server then rolls the transaction back.
+    const onAbort = () => {
+      c.end().catch(() => {});
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      return await this.#write(scan);
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason;
+      throw e;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async #write(scan: ScanWrite): Promise<WriteResult> {
     const c = this.#client;
     const s = this.#schema;
     if (!this.#connected) {
@@ -172,7 +207,17 @@ export class PgStore implements InventoryStore {
       await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
         `oci-resource-inventory:${s}`,
       ]);
-      for (const stmt of ddl(s)) await c.query(stmt);
+      // DDL takes exclusive locks (CREATE OR REPLACE VIEW blocks readers of
+      // the view until commit) and needs CREATE rights, so only run it when
+      // something is missing.
+      const present = await c.query(
+        `SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL
+           AND to_regclass($3) IS NOT NULL AS ok`,
+        [`${s}.resources`, `${s}.scans`, `${s}.current_resources`],
+      );
+      if (!present.rows[0]?.ok) {
+        for (const stmt of ddl(s)) await c.query(stmt);
+      }
 
       let inserted = 0;
       let updated = 0;

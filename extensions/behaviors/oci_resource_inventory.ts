@@ -67,7 +67,7 @@ const GlobalArgsSchema = z.object({
     "Profile in the config file. Default DEFAULT.",
   ),
   homeRegion: z.string().optional().describe(
-    "Region for the tenancy-level calls and the IAM listing; any subscribed region works. Defaults to the config file profile's region; required with key arguments.",
+    "Region for the tenancy-level calls and the IAM listing; any subscribed region works. Defaults to the config file profile's region; required with key arguments, or with a profile that has none.",
   ),
   label: z.string().optional().describe(
     "Free-form tenancy label stored on every row, e.g. the profile name.",
@@ -221,6 +221,31 @@ function emptyToNull<T extends object>(value: T | undefined): T | null {
   return value && Object.keys(value).length > 0 ? value : null;
 }
 
+/**
+ * `value` with NUL characters removed from every string in it: Postgres
+ * refuses them in text and jsonb, and one would fail the whole write.
+ */
+export function withoutNul<T>(value: T): T {
+  if (typeof value === "string") {
+    return (value.includes("\u0000")
+      ? value.replaceAll("\u0000", "")
+      : value) as T;
+  }
+  if (Array.isArray(value)) return value.map(withoutNul) as T;
+  if (value && typeof value === "object" && !(value instanceof Date)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [withoutNul(k), withoutNul(v)]),
+    ) as T;
+  }
+  return value;
+}
+
+/** Whether a search result can be stored: it has an OCID and a type. */
+function usable(item: SearchItem): boolean {
+  return typeof item.identifier === "string" && item.identifier !== "" &&
+    typeof item.resourceType === "string" && item.resourceType !== "";
+}
+
 /** A row from a Resource Search result. */
 export function rowFromSearch(
   item: SearchItem,
@@ -229,7 +254,7 @@ export function rowFromSearch(
   label: string | null,
   paths: Map<string, string>,
 ): ResourceRow {
-  return {
+  return withoutNul({
     resourceKey: item.identifier,
     tenancyId,
     label,
@@ -246,7 +271,30 @@ export function rowFromSearch(
     freeformTags: emptyToNull(item.freeformTags),
     definedTags: emptyToNull(item.definedTags),
     systemTags: emptyToNull(item.systemTags),
-  };
+  });
+}
+
+/**
+ * `text` with the database URL, and the password in it, replaced: driver
+ * errors can quote either.
+ */
+export function redact(text: string, databaseUrl: string): string {
+  const secrets = [databaseUrl];
+  const password = /^[a-z0-9+.-]+:\/\/[^:/?#@]*:([^@]*)@/i.exec(databaseUrl)
+    ?.[1];
+  if (password) {
+    secrets.push(password);
+    try {
+      secrets.push(decodeURIComponent(password));
+    } catch {
+      // Not percent-encoded.
+    }
+  }
+  let out = text;
+  for (const secret of secrets.filter((x) => x.length > 0)) {
+    out = out.replaceAll(secret, "***");
+  }
+  return out;
 }
 
 /** A structured query for these types, or every type. */
@@ -305,13 +353,21 @@ export const behavior = {
           ? [...new Set(args.onlyTypes.map((t) => t.trim()).filter(Boolean))]
           : null;
         for (const t of onlyTypes ?? []) {
-          if (!TYPE_NAME.test(t)) {
+          // "all" would turn the query into query all resources.
+          if (!TYPE_NAME.test(t) || t.toLowerCase() === "all") {
             throw new Error(
               `onlyTypes must be Resource Search type names such as instance or vcn, got ${
                 JSON.stringify(t)
               }`,
             );
           }
+        }
+        if (
+          onlyTypes && !includeGlobal && onlyTypes.every((t) => isGlobalType(t))
+        ) {
+          throw new Error(
+            "onlyTypes lists only IAM types, which includeGlobal false leaves out: nothing would be read.",
+          );
         }
         const oci = args._oci ?? sdkConnection(g);
         const tenancyId = oci.tenancyId;
@@ -323,20 +379,23 @@ export const behavior = {
           );
         }
 
-        const bounded = () => {
-          const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
-          return {
-            timeout,
-            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-          };
-        };
         /** Run `fn` against `region`'s API with a bounded signal. */
         const inRegion = async <T>(
           region: string,
           fn: (api: ReturnType<Connection["api"]>) => Promise<T>,
         ): Promise<T> => {
-          const b = bounded();
-          const api = oci.api(region, b.signal);
+          const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
+          // Aborted once fn settles, so nothing it left running carries on.
+          const done = new AbortController();
+          const api = oci.api(
+            region,
+            AbortSignal.any([
+              timeout,
+              done.signal,
+              ...(signal ? [signal] : []),
+            ]),
+          );
+          const b = { timeout };
           try {
             return await fn(api);
           } catch (e) {
@@ -346,6 +405,7 @@ export const behavior = {
             }
             throw e;
           } finally {
+            done.abort();
             api.close();
           }
         };
@@ -391,6 +451,12 @@ export const behavior = {
         const disabledRegions = regions.filter((r) => !ready(r)).map((r) =>
           r.name
         );
+        // Only a region the tenancy has no subscription to at all is known to
+        // be empty; one in progress (or in a state this code doesn't know)
+        // is left alone.
+        const unsubscribed = regions
+          .filter((r) => r.status === "NOT_SUBSCRIBED" && !skip.has(r.name))
+          .map((r) => r.name);
         const skippedRegions = regions
           .filter((r) => ready(r) && skip.has(r.name)).map((r) => r.name);
         const targets = regions
@@ -402,81 +468,93 @@ export const behavior = {
         const results: RegionResult[] = [];
         const covered: CoveredScope[] = [];
 
-        // ---- IAM, once, in the home region. Compartments are always read:
-        // every row's compartment path comes from them.
+        // ---- IAM, once, in the home region. Compartments are always read
+        // (every row's compartment path comes from them), and so are policies:
+        // the tenancy's root policies prove the credentials can see it.
         const globalTypes = includeGlobal
           ? GLOBAL_TYPES.filter((t) =>
             !onlyTypes || onlyTypes.some((o) => o.toLowerCase() === t)
           )
           : [];
-        let paths = new Map<string, string>([[tenancyId, "/"]]);
+        let paths: Map<string, string>;
         {
           const started = Date.now();
           const query = searchQuery(
-            [...new Set(["compartment", ...globalTypes])],
+            [...new Set(["compartment", "policy", ...globalTypes])],
           );
+          let items: SearchItem[];
           try {
-            const items = await inRegion(
+            items = (await inRegion(
               homeRegion,
               (api) => searchAll(api, query),
-            );
-            // Deleted compartments still name the path of what was in them.
-            paths = compartmentPaths(
-              tenancyId,
-              items.filter((i) =>
-                i.resourceType.toLowerCase() === "compartment"
-              ),
-            );
-            if (globalTypes.length > 0) {
-              const wanted = new Set(globalTypes);
-              const live = items.filter((i) =>
-                wanted.has(i.resourceType.toLowerCase())
-              );
-              const kept = live.filter((i) => !isGone(i));
-              for (const item of kept) {
-                const row = rowFromSearch(
-                  item,
-                  "global",
-                  tenancyId,
-                  label,
-                  paths,
-                );
-                rows.set(row.resourceKey, row);
-              }
-              covered.push(
-                onlyTypes
-                  ? { region: "global", types: globalTypes }
-                  : { region: "global" },
-              );
-              results.push({
-                region: "global",
-                complete: true,
-                resources: kept.length,
-                resourceTypes: new Set(kept.map((i) => i.resourceType)).size,
-                goneSkipped: live.length - kept.length,
-                error: null,
-                seconds: (Date.now() - started) / 1000,
-              });
-            }
+            )).filter(usable);
           } catch (e) {
             if (signal?.aborted) throw e;
-            const error = errorText(e);
-            log?.warning(
-              "IAM listing in {region} failed; compartment paths are unknown: {error}",
-              { region: homeRegion, error },
+            // Without compartments every stored path would be wiped, and
+            // without policies nothing proves the credentials see the
+            // tenancy, so carrying on could mark everything removed.
+            throw new Error(
+              `IAM listing in ${homeRegion} failed, so nothing was written: ${
+                errorText(e)
+              }`,
             );
-            if (globalTypes.length > 0) {
-              results.push({
-                region: "global",
-                complete: false,
-                resources: 0,
-                resourceTypes: 0,
-                goneSkipped: 0,
-                error,
-                seconds: (Date.now() - started) / 1000,
-              });
-            }
           }
+          // Every tenancy has policies in its root compartment (the tenant
+          // admin policy can't be deleted). Not seeing one means Search can't
+          // see the tenancy, and an empty listing would read as "everything
+          // was deleted".
+          const rootPolicy = items.some((i) =>
+            i.resourceType.toLowerCase() === "policy" &&
+            i.compartmentId === tenancyId && !isGone(i)
+          );
+          if (!rootPolicy) {
+            throw new Error(
+              "Resource Search shows no policy in the root compartment, so these credentials can't see the tenancy; nothing was written. They need at least inspect on the tenancy's resources (see Permissions in the README).",
+            );
+          }
+          // Deleted compartments still name the path of what was in them.
+          paths = compartmentPaths(
+            tenancyId,
+            items.filter((i) => i.resourceType.toLowerCase() === "compartment"),
+          );
+          if (globalTypes.length > 0) {
+            const wanted = new Set(globalTypes);
+            const live = items.filter((i) =>
+              wanted.has(i.resourceType.toLowerCase())
+            );
+            const kept = live.filter((i) => !isGone(i));
+            for (const item of kept) {
+              const row = rowFromSearch(
+                item,
+                "global",
+                tenancyId,
+                label,
+                paths,
+              );
+              rows.set(row.resourceKey, row);
+            }
+            covered.push(
+              onlyTypes
+                ? { region: "global", types: globalTypes }
+                : { region: "global" },
+            );
+            results.push({
+              region: "global",
+              complete: true,
+              resources: kept.length,
+              resourceTypes: new Set(kept.map((i) => i.resourceType)).size,
+              goneSkipped: live.length - kept.length,
+              error: null,
+              seconds: (Date.now() - started) / 1000,
+            });
+          }
+          log?.info(
+            "IAM: {compartments} compartments, {rows} tenancy-wide resources kept",
+            {
+              compartments: paths.size - 1,
+              rows: rows.size,
+            },
+          );
         }
 
         // ---- Every region, one listing each.
@@ -493,7 +571,9 @@ export const behavior = {
               (api) => searchAll(api, regionQuery),
             );
             // IAM comes from the home region's listing instead.
-            const regional = items.filter((i) => !isGlobalType(i.resourceType));
+            const regional = items.filter((i) =>
+              usable(i) && !isGlobalType(i.resourceType)
+            );
             const kept = regional.filter((i) => !isGone(i));
             for (const item of kept) {
               const row = rowFromSearch(item, region, tenancyId, label, paths);
@@ -537,26 +617,21 @@ export const behavior = {
           }
         });
 
-        // A region no longer subscribed has nothing in it.
-        for (const r of disabledRegions) {
+        // A region the tenancy isn't subscribed to has nothing in it.
+        for (const r of unsubscribed) {
           if (!only || only.has(r)) covered.push({ region: r });
         }
 
         // Nothing read at all means something is wrong, not an empty tenancy.
-        if (results.length > 0 && results.every((r) => r.error !== null)) {
-          throw new Error(
-            `Every listing failed; first error: ${results[0].error}`,
-          );
-        }
-        // Every tenancy has at least an administrators group and its policy,
-        // so an empty IAM listing means the credentials can't see it.
-        const globalResult = results.find((r) => r.region === "global");
+        const regionResults = results.filter((r) => r.region !== "global");
         if (
-          !onlyTypes && globalResult?.complete &&
-          globalResult.resources === 0
+          regionResults.length > 0 &&
+          regionResults.every((r) => r.error !== null)
         ) {
           throw new Error(
-            "Resource Search returned no IAM resources at all; the credentials need at least inspect on the tenancy's resources (see Permissions in the README).",
+            `Every region's listing failed; first error: ${
+              regionResults[0].error
+            }`,
           );
         }
 
@@ -564,7 +639,15 @@ export const behavior = {
         const complete = results.every((r) => r.complete) && !only &&
           !onlyTypes;
         const finishedAt = new Date().toISOString();
-        const store = args._store ?? new PgStore(g.databaseUrl, schema);
+        let store: InventoryStore;
+        try {
+          store = args._store ?? new PgStore(g.databaseUrl, schema);
+        } catch {
+          // The driver's message quotes the URL, password included.
+          throw new Error(
+            "databaseUrl is not a valid Postgres URL; check it, and URL-encode any special characters in the password.",
+          );
+        }
         let written;
         try {
           written = await store.write({
@@ -581,11 +664,12 @@ export const behavior = {
               region: r.region,
               error: r.error,
             })),
-          });
+          }, signal);
         } catch (e) {
+          if (signal?.aborted) throw e;
           throw new Error(
             `Writing ${rows.size} resources to Postgres failed (nothing was changed): ${
-              errorText(e)
+              redact(errorText(e), g.databaseUrl)
             }`,
           );
         } finally {

@@ -4,6 +4,7 @@
  *
  * @module
  */
+import process from "node:process";
 import * as common from "npm:oci-common@2.149.0";
 import * as identity from "npm:oci-identity@2.149.0";
 import * as resourcesearch from "npm:oci-resourcesearch@2.149.0";
@@ -61,10 +62,42 @@ export interface AuthArgs {
   passphrase?: string;
   configFile?: string;
   profile?: string;
+  /** Lent to a config file profile that has no region of its own. */
+  homeRegion?: string;
 }
 
 /** Largest page Resource Search returns. */
 export const SEARCH_PAGE_SIZE = 1000;
+
+/** Attempts per call, the first included, for throttling and server errors. */
+const RETRY_ATTEMPTS = 6;
+
+/** Longest wait between attempts, in seconds. */
+const MAX_RETRY_DELAY = 8;
+
+/**
+ * The SDK's retry rules (429, 5xx, 409 IncorrectState, network errors) with a
+ * short backoff that gives up at once when `signal` aborts. Without it the
+ * SDK keeps retrying an abandoned call for about a minute and a half, and
+ * doesn't retry the networking GETs at all.
+ */
+export function retryConfiguration(
+  signal: AbortSignal,
+): common.RetryConfiguration {
+  const defaults = common.OciSdkDefaultRetryConfiguration;
+  return {
+    retryCondition: (e) => !signal.aborted && defaults.retryCondition(e),
+    terminationStrategy: {
+      shouldTerminate: (c) =>
+        signal.aborted || c.attemptCount >= RETRY_ATTEMPTS - 1,
+    },
+    delayStrategy: {
+      delay: (c) =>
+        Math.min(2 ** c.attemptCount, MAX_RETRY_DELAY) + Math.random(),
+    },
+    backupBinaryBody: false,
+  };
+}
 
 const KEY_ARGS = [
   "tenancyId",
@@ -89,10 +122,7 @@ function authFrom(g: AuthArgs): {
   if (!explicit) {
     let provider: common.ConfigFileAuthenticationDetailsProvider;
     try {
-      provider = new common.ConfigFileAuthenticationDetailsProvider(
-        g.configFile,
-        g.profile,
-      );
+      provider = configFileProvider(g);
     } catch (e) {
       throw new Error(
         `Could not read the OCI config file ${
@@ -141,9 +171,36 @@ function authFrom(g: AuthArgs): {
   };
 }
 
-/** Settle with `p`, or reject as soon as `signal` aborts. */
-function abortable<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+/**
+ * The config file provider. The SDK refuses a profile without a region unless
+ * OCI_REGION is set, so homeRegion is lent to it for the construction, which
+ * is synchronous: nothing else can see the variable meanwhile.
+ */
+function configFileProvider(
+  g: AuthArgs,
+): common.ConfigFileAuthenticationDetailsProvider {
+  const build = () =>
+    new common.ConfigFileAuthenticationDetailsProvider(g.configFile, g.profile);
+  const region = g.homeRegion?.trim().toLowerCase();
+  if (!region || process.env.OCI_REGION !== undefined) return build();
+  process.env.OCI_REGION = region;
+  try {
+    return build();
+  } finally {
+    delete process.env.OCI_REGION;
+  }
+}
+
+/**
+ * Start `start` unless `signal` has aborted, and settle with it or reject as
+ * soon as `signal` aborts, whichever comes first.
+ */
+export function abortable<T>(
+  start: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
+  const p = start();
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -168,8 +225,12 @@ export function sdkConnection(g: AuthArgs): Connection {
     tenancyId: auth.tenancyId,
     region: auth.region,
     api(region, signal) {
-      // The signal also goes to fetch, so an abandoned call is cancelled.
-      const config = { httpOptions: { signal } };
+      // The signal also goes to fetch, so an abandoned call is cancelled,
+      // and to the retry rules, so it isn't retried either.
+      const config = {
+        httpOptions: { signal },
+        retryConfiguration: retryConfiguration(signal),
+      };
       let idc: identity.IdentityClient | undefined;
       let rsc: resourcesearch.ResourceSearchClient | undefined;
       const id = () => {
@@ -186,7 +247,7 @@ export function sdkConnection(g: AuthArgs): Connection {
         }
         return rsc;
       };
-      const run = <T>(p: () => Promise<T>) => abortable(p(), signal);
+      const run = <T>(p: () => Promise<T>) => abortable(p, signal);
       return {
         listRegions: () => run(async () => (await id().listRegions({})).items),
         listRegionSubscriptions: (tenancyId) =>
@@ -285,10 +346,25 @@ export async function tenancyRegions(
       home: s.isHomeRegion === true,
     });
   }
-  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const regions = [...byName.values()].sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
+  // Every tenancy is subscribed to its home region. An answer without one
+  // would make every region look unsubscribed, so don't act on it.
+  if (!regions.some((r) => r.home && r.status === "READY")) {
+    throw new Error(
+      `ListRegionSubscriptions returned no ready home region (got ${
+        JSON.stringify(subs)
+      }); refusing to treat every region as unsubscribed.`,
+    );
+  }
+  return regions;
 }
 
-/** Run `fn` over `items` with at most `limit` in flight. */
+/**
+ * Run `fn` over `items` with at most `limit` in flight. Once one call fails no
+ * new item is started, and the first failure is what rejects.
+ */
 export async function mapPool<T, R>(
   items: T[],
   limit: number,
@@ -296,12 +372,18 @@ export async function mapPool<T, R>(
 ): Promise<R[]> {
   const results: R[] = new Array(items.length);
   let next = 0;
+  let failed = false;
   const workers = Array.from(
     { length: Math.min(limit, items.length) },
     async () => {
-      while (next < items.length) {
+      while (!failed && next < items.length) {
         const i = next++;
-        results[i] = await fn(items[i]);
+        try {
+          results[i] = await fn(items[i]);
+        } catch (e) {
+          failed = true;
+          throw e;
+        }
       }
     },
   );
